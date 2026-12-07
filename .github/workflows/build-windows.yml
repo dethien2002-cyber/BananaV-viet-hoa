@@ -1,0 +1,128 @@
+name: Build Windows (Vietnamese)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  UPSTREAM_TAG: v0.4.0
+
+jobs:
+  windows-x64:
+    name: Windows x64 (Tiếng Việt)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Clone upstream BananaV
+        shell: bash
+        run: git clone --depth 1 --branch "$UPSTREAM_TAG" https://github.com/acasoq-web/BananaV.git upstream
+
+      - name: Apply Vietnamese localization
+        shell: bash
+        run: python3 apply_viet_hoa.py upstream
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: viet-hoa-windows
+          workspaces: upstream
+
+      - name: i18n and font tests
+        working-directory: upstream
+        run: cargo test --release -p bv-ui-egui --lib -- i18n interface_fonts
+
+      - name: Build BananaV
+        working-directory: upstream
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release -p bananav -p bananav-cli
+
+      - name: Build the 32-bit bridge
+        working-directory: upstream
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release -p bananav-bridge32 --target i686-pc-windows-msvc
+
+      - name: Package folder
+        shell: bash
+        working-directory: upstream
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          name="BananaV-$version-viet-hoa-windows-x64"
+          mkdir -p "dist/$name"
+          cp target/release/bananav.exe "dist/$name/BananaV.exe"
+          cp target/release/bananav-cli.exe "dist/$name/bananav-cli.exe"
+          cp target/i686-pc-windows-msvc/release/bananav-bridge32.exe "dist/$name/bananav-bridge32.exe"
+          cp packaging/windows/README.txt "dist/$name/"
+          cp LICENSE "dist/$name/LICENSE.txt"
+          cp crates/effects/fonts/OFL.txt "dist/$name/Arimo-OFL.txt"
+          cp crates/ocio/licenses/ACES.md "dist/$name/ACES-license.md"
+          cp crates/effects/licenses/gl-transitions.md "dist/$name/GL-Transitions-license.md"
+          cp crates/effects/licenses/lensfun.md "dist/$name/Lensfun-database-license.md"
+          cp crates/vst3-sys/licenses/vst3-pluginterfaces.txt "dist/$name/VST3-SDK-interfaces-license.txt"
+          python tools/third_party_notices.py "$(rustc -vV | sed -n 's/^host: //p')" > "dist/$name/THIRD-PARTY-NOTICES.txt"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          if (-not (Test-Path $iscc)) {
+            Invoke-WebRequest -OutFile innosetup.exe https://jrsoftware.org/download.php/is.exe
+            Start-Process -Wait innosetup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-'
+          }
+          & $iscc /Qp "/DAppVersion=$env:VERSION" "/DArch=x64" "/DFiles=$PWD\dist\$env:NAME" "/O$PWD\dist-setup" "/F$env:NAME-setup" packaging\windows\bananav.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Compress-Archive -Path "dist\$env:NAME" -DestinationPath "dist-setup\$env:NAME.zip"
+          Get-FileHash "dist-setup\$env:NAME-setup.exe" -Algorithm SHA256
+          Get-ChildItem dist-setup | Select-Object Name, Length
+
+      - name: Installer smoke test
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          $setup = Start-Process -Wait -PassThru "dist-setup\$env:NAME-setup.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=desktopicon,projects'
+          if ($setup.ExitCode) { throw "installer exit $($setup.ExitCode)" }
+          $app = "$env:LOCALAPPDATA\Programs\BananaV"
+          foreach ($file in "$app\BananaV.exe", "$app\bananav.ico", "$app\LICENSE.txt") {
+            if (-not (Test-Path $file)) { throw "missing $file" }
+          }
+          $running = Start-Process -PassThru "$app\BananaV.exe"
+          Start-Sleep 20
+          if ($running.HasExited) { Write-Warning "BananaV exited with $($running.ExitCode)" } else { $running | Stop-Process -Force; "BananaV still running after 20 s" }
+          Start-Process -Wait "$app\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}-setup
+          path: |
+            upstream/dist-setup/${{ env.NAME }}-setup.exe
+            upstream/dist-setup/${{ env.NAME }}.zip
+          retention-days: 30
+
+      - name: Publish release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="viet-hoa-v${VERSION}-${GITHUB_RUN_NUMBER}"
+          notes="Unofficial Vietnamese localization of BananaV ${VERSION} (Windows x64). Based on https://github.com/acasoq-web/BananaV tag ${UPSTREAM_TAG}; translation catalog and build scripts are in this repository. GPL-3.0-or-later. Installer is not code-signed."
+          gh release create "$tag" \
+            "upstream/dist-setup/${NAME}-setup.exe" \
+            "upstream/dist-setup/${NAME}.zip" \
+            --title "BananaV ${VERSION} Tiếng Việt (Windows x64)" \
+            --notes "$notes" \
+            --target "$GITHUB_SHA"
